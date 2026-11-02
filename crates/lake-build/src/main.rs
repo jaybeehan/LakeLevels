@@ -206,7 +206,8 @@ fn build(out: &Path) -> Res<()> {
     let (now_days, updated) = now_utc();
     let today = (now_days - LST_OFFSET_DAYS).floor() as i64;
     let f = Fetcher::new();
-    let mut loader = Loader::new();
+    // a lake doesn't move half a metre in a day, so treat anything bigger as a sensor error
+    let mut loader = Loader::with_spike_limit(0.5);
     println!("Fetching approved historical data…");
     fetch_hydat(&f, &mut loader)?;
     let Some(approved_until) = loader.approved_until() else {
@@ -215,7 +216,10 @@ fn build(out: &Path) -> Res<()> {
     println!("Fetching real-time data…");
     fetch_realtime(&f, &mut loader, today);
 
-    let (s, _) = loader.finish();
+    let (s, _, spikes) = loader.finish_with_spikes();
+    for (t, v) in spikes {
+        eprintln!("  real-time {}: dropped daily value {v:.3} m as a spike", iso(t));
+    }
     println!("Merged series: {} days, {} to {}", s.len(), iso(s.first()), iso(s.last()));
 
     // compact daily series for the page: day offsets from t0, levels, provisional flags
