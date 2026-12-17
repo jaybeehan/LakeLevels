@@ -52,6 +52,18 @@ fn main() {
     }
 }
 
+/// Data source is down: end the run without an error and tell the workflow not to deploy.
+/// The page that's already live stays up; the next scheduled run tries again.
+fn skip_publish(reason: &str) {
+    println!("::warning::Skipping today's update, data source unavailable ({reason}). The live page is unchanged.");
+    if let Ok(path) = std::env::var("GITHUB_OUTPUT") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+            let _ = writeln!(f, "publish=false");
+        }
+    }
+}
+
 // ---------------------------------------------------------------- fetching
 
 /// Percent-encode a query value, leaving `[]:,` alone like the Python version did.
@@ -73,17 +85,22 @@ struct Fetcher {
 impl Fetcher {
     fn new() -> Fetcher {
         let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(60))
             .user_agent("lake-levels (github.com/jaybeehan/LakeLevels)")
             .build();
         Fetcher { agent }
     }
 
-    /// GET `url?params` as text, retrying a few times on network or server errors.
+    /// GET `url?params` as text, retrying with growing waits (30 s, 1, 2, 4 min)
+    /// so short outages at Environment Canada ride through.
     fn get(&self, url: &str, params: &[(&str, String)]) -> Res<String> {
+        self.get_tries(url, params, 5)
+    }
+
+    /// Same as `get`, with a chosen number of tries (for data the run can live without).
+    fn get_tries(&self, url: &str, params: &[(&str, String)], tries: u32) -> Res<String> {
         let q: Vec<String> = params.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect();
         let full = format!("{url}?{}", q.join("&"));
-        let tries = 4;
         for attempt in 0..tries {
             match self.agent.get(&full).call() {
                 Ok(resp) => {
@@ -96,8 +113,9 @@ impl Fetcher {
                     if attempt == tries - 1 {
                         return Err(Box::new(e));
                     }
-                    eprintln!("  retrying after error: {e}");
-                    std::thread::sleep(Duration::from_secs(10 * (attempt as u64 + 1)));
+                    let wait = 30u64 << attempt;
+                    eprintln!("  retrying in {wait} s after error: {e}");
+                    std::thread::sleep(Duration::from_secs(wait));
                 }
             }
         }
@@ -134,12 +152,12 @@ fn fetch_realtime(f: &Fetcher, loader: &mut Loader, today: i64) {
         let (y, m) = (ty + mm.div_euclid(12), (mm.rem_euclid(12) + 1) as u32);
         let start = day(y, m, 1);
         let end = day(y + (m == 12) as i64, m % 12 + 1, 1);
-        let text = match f.get(REALTIME_URL, &[
+        let text = match f.get_tries(REALTIME_URL, &[
             ("stations[]", STATION.into()),
             ("parameters[]", "46".into()),
             ("start_date", format!("{} 07:00:00", iso(start))),
             ("end_date", format!("{} 07:00:00", iso(end))),
-        ]) {
+        ], 2) {
             Ok(t) => t,
             Err(e) => {
                 // a missing month shouldn't sink the whole run
@@ -155,11 +173,11 @@ fn fetch_realtime(f: &Fetcher, loader: &mut Loader, today: i64) {
 
 /// All hydrometric stations as JSON: [number, name, province, lat, lon, active, real_time].
 fn fetch_stations(f: &Fetcher) -> Res<(String, usize)> {
-    let text = f.get(STATIONS_URL, &[
+    let text = f.get_tries(STATIONS_URL, &[
         ("f", "csv".into()),
         ("limit", "20000".into()),
         ("properties", "STATION_NUMBER,STATION_NAME,PROV_TERR_STATE_LOC,STATUS_EN,REAL_TIME".into()),
-    ])?;
+    ], 2)?;
     let csv = Csv::parse(&text);
     let c = |n: &str| csv.col(n);
     let (cn, cname, cprov, cst, crt, cx, cy) =
@@ -209,7 +227,10 @@ fn build(out: &Path) -> Res<()> {
     // a lake doesn't move half a metre in a day, so treat anything bigger as a sensor error
     let mut loader = Loader::with_spike_limit(0.5);
     println!("Fetching approved historical data…");
-    fetch_hydat(&f, &mut loader)?;
+    if let Err(e) = fetch_hydat(&f, &mut loader) {
+        skip_publish(&e.to_string());
+        return Ok(());
+    }
     let Some(approved_until) = loader.approved_until() else {
         return Err("No historical data came back; leaving the old data in place.".into());
     };

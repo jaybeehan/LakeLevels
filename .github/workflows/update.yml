@@ -19,8 +19,11 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      publish: ${{ steps.data.outputs.publish != 'false' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust (with the WebAssembly target)
         run: |
@@ -45,23 +48,30 @@ jobs:
           ls -l site/pkg
 
       - name: Download and process water level data
+        id: data
         run: cargo run -p lake-build --release -- site/data
 
+      # If Environment Canada's server was down, the build ends cleanly with publish=false:
+      # nothing is checked, uploaded or deployed, and the live page stays as it was.
       - name: Check the site before publishing
+        if: steps.data.outputs.publish != 'false'
         run: node scripts/smoke-test.mjs site
 
-      - uses: actions/configure-pages@v5
+      - if: steps.data.outputs.publish != 'false'
+        uses: actions/configure-pages@v6
 
-      - uses: actions/upload-pages-artifact@v3
+      - if: steps.data.outputs.publish != 'false'
+        uses: actions/upload-pages-artifact@v5
         with:
           path: site
 
   deploy:
     needs: build
+    if: needs.build.outputs.publish == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
